@@ -1,161 +1,76 @@
-# Clevo keyboard backlight
+# Clevo keyboard backlight (`0x26`)
 
-Драйвер и набор утилит для подсветки клавиатуры ноутбуков Clevo, у которых
-прошивка сообщает тип подсветки `0x26`, а штатный `tuxedo-keyboard` его не
-знает. Патч включает 3-зонный RGB-интерфейс, после чего подсветкой можно
-управлять из userspace: цвет, яркость, режимы `static` / `keys` / `music` /
-`system`, TUI и музыкальная реакция на звук.
+Патч драйвера и userspace-утилиты для подсветки клавиатуры Clevo, где
+прошивка сообщает тип `0x26`, а `tuxedo-keyboard` его не знает.
 
-Проверено на **ARDOR GAMING V25x_V26xRNx** (Clevo `CLV0001`, Insyde,
-i7-13620H, RTX 4060). Физически это одна RGB-зона, поэтому эффекты
-подсвечивают всю клавиатуру целиком.
+Проверено на **ARDOR GAMING V25x_V26xRNx** (Clevo `CLV0001`). Физически
+это одна RGB-зона — подсвечивается вся клавиатура.
+
+> **Проект полностью сделан ИИ** по описанию задачи и проверен на одном
+> ноутбуке. Код «как есть»: без гарантий, тестов и поддержки.
 
 ## Возможности
 
-- Патч драйвера: `0x26` → `3_ZONE_RGB`, LED-устройство
-  `/sys/class/leds/rgb:kbd_backlight`.
-- Сохранение цвета и яркости между перезагрузками и после сна.
-- `Fn + /` — включить/выключить, `Fn + +` / `Fn + -` — яркость.
-- Четыре режима, переключаются на лету:
-  - `static` — сохранённый цвет и яркость;
-  - `keys` — вспышка на нажатия, плавное затухание в простое;
-  - `music` — цвет из обложки трека, яркость от атак в музыке;
-  - `system` — CPU, температура, батарея, RAM или «худшее из».
-- TUI для всего этого: `kbdlight ui`.
-- Один конфиг `~/.config/kbdlight/config` с комментариями ко всем ручкам.
-- Прямой низколатентный захват звука через PipeWire (`pw-cat`), ~0.1–0.3 с
-  реакции.
-
-## Структура
-
-```
-.
-├── files/                  # userspace: команды, демоны, юниты, правила udev
-│   ├── kbdlight            # CLI: цвет, яркость, режимы
-│   ├── kbdlight-react      # демон режимов + музыкальный DSP
-│   ├── kbdlight-tui        # терминальное меню
-│   ├── kbdlightd           # обработчик Fn-яркости
-│   ├── kbdlight-anim       # старые отдельные эффекты (по желанию)
-│   └── *.service, *.rules  # systemd и udev
-├── source/                 # пропатченный clevo-keyboard 3.2.10 (DKMS)
-├── patch-0x26.patch        # патч отдельно, для истории
-├── config.example          # полный конфиг со всеми вариантами и диапазонами
-├── setup.sh                # установка драйвера + userspace
-└── files/install.sh        # только userspace (драйвер уже стоит)
-```
+- Патч `0x26` → `3_ZONE_RGB`, появляется `/sys/class/leds/rgb:kbd_backlight`.
+- Цвет и яркость сохраняются между перезагрузками и после сна.
+- `Fn + /` — вкл/выкл, `Fn + +` / `Fn + -` — яркость.
+- Режимы: `static`, `keys` (вспышки при печати), `music` (реакция на звук,
+  цвет из обложки), `system` (CPU / температура / батарея / RAM).
+- TUI: `kbdlight ui`, один конфиг `~/.config/kbdlight/config`.
+- Музыка: низколатентный захват PipeWire, детектор атак, A-weighting.
 
 ## Установка
 
-Arch Linux (или производный), Secure Boot выключен — иначе модуль не
-загрузится.
+Arch Linux, Secure Boot выключен.
 
 ```bash
 git clone <repo-url> ~/Documents/clevo-backlight
 cd ~/Documents/clevo-backlight
 sudo bash setup.sh
-```
 
-`setup.sh` поставит зависимости, соберёт модуль через DKMS, установит
-утилиты, юниты, udev-правила и применит подсветку.
-
-Затем включите пользовательский сервис режимов:
-
-```bash
-# полный конфиг с комментариями (необязательно, сервис создаст минимальный)
 mkdir -p ~/.config/kbdlight
 cp config.example ~/.config/kbdlight/config
-
 systemctl --user enable --now kbdlight-react
-kbdlight mode keys        # или music / system / static
+kbdlight mode keys
 ```
 
-Проверка:
+Только userspace, если драйвер уже стоит: `sudo sh files/install.sh`.
 
-```bash
-kbdlight status
-systemctl --user status kbdlight-react
-sudo dmesg | grep -i 'backlight type'
-```
-
-Если драйвер уже установлен и нужен только userspace:
-
-```bash
-sudo sh files/install.sh
-```
+Зависимости: `dkms`, `base-devel`, заголовки ядра, `python-numpy`,
+`python-pillow`, `playerctl`, PipeWire (`pw-cat`), `pactl`.
 
 ## Использование
 
 ```bash
-kbdlight                  # белый, полная яркость
+kbdlight                 # белый, максимум
 kbdlight on | off
 kbdlight level 0-255
 kbdlight color 255 0 0
-kbdlight color FF0000
 kbdlight status
+
+kbdlight mode            # текущий режим
+kbdlight mode static|keys|music|system
+kbdlight ui              # TUI
 ```
 
-Режимы:
-
-```bash
-kbdlight mode             # показать текущий
-kbdlight mode static
-kbdlight mode keys
-kbdlight mode music
-kbdlight mode system
-kbdlight ui               # TUI: стрелки, Enter, e — править конфиг
-```
-
-Последнее состояние хранится в `/var/lib/kbd-backlight/state`, текущий
-режим — в `~/.config/kbdlight/mode`.
-
-### Режим system
-
-В TUI у `system` есть подменю источника (или `SYSTEM_SOURCE` в конфиге):
-
-| Источник | Поведение |
-|---|---|
-| `cpu` | зелёный в простое → красный под нагрузкой |
-| `temp` | зелёный когда холодно → красный когда горячо |
-| `battery` | зелёный при 100% → красный при 0%; яркость 75% → 10% |
-| `ram` | занятая RAM без swap: зелёный свободно → красный полно |
-| `all` | худший из battery / CPU / RAM |
-
-### Режим music
-
-- Захват идёт с monitor-устройства текущего default sink напрямую через
-  PipeWire, без буферизации PulseAudio.
-- Цвет по умолчанию берётся из обложки текущего трека
-  (`playerctl` → `mpris:artUrl`), чёрные пиксели отбрасываются.
-- Яркость реагирует на **атаки** (spectral flux), а не на абсолютную
-  громкость: ровный пэд или бас не «съедает» вспышку, а кик, снейр или
-  новая нота дают импульс.
-- A-weighting приводит полосы к воспринимаемой громкости; адаптивный порог
-  и минимальный интервал между вспышками убирают лишнее мигание.
-- Устойчивый фон не поднимает «пол» яркости — он фиксированно тёмный,
-  поэтому плотный микс не гасит ритм.
-
-Если обложки нет или нужен старый вариант — `MUSIC_COLOR=spectrum`.
+Состояние: `/var/lib/kbd-backlight/state`, режим: `~/.config/kbdlight/mode`.
 
 ## Настройки
 
-Всё лежит в `~/.config/kbdlight/config`. После правки:
+Всё в `~/.config/kbdlight/config`, после правки:
+`systemctl --user restart kbdlight-react`.
 
-```bash
-systemctl --user restart kbdlight-react
-```
-
-Полный список с вариантами и диапазонами — в [`config.example`](config.example).
-Кратко:
+Полный список с комментариями и диапазонами — [`config.example`](config.example).
+Основное:
 
 ```ini
 COLOR="auto"              # auto | "R G B"
 IDLE=0.05                 # яркость в простое (keys)
 FADE=1                    # затухание, сек
 GAIN=0.6                  # прибавка за нажатие
-HUE_STEP=0.018            # сдвиг оттенка (auto)
 
 MUSIC_IDLE=0.08           # яркость в тишине
-MUSIC_BANDS=on            # on (flux) | energy | off
+MUSIC_BANDS=on            # on (атаки) | energy (уровень) | off
 MUSIC_BASS_GAIN=1.10
 MUSIC_MID_GAIN=0.25
 MUSIC_HIGH_GAIN=0.10
@@ -164,44 +79,28 @@ MUSIC_FLUX_THRESHOLD=0.12 # отсечка слабых атак
 MUSIC_FLUX_ADAPT=1.5      # адаптивный порог (0 = выкл)
 MUSIC_WEIGHTING=a         # a | none
 MUSIC_MIN_GAP=0.12        # мин. интервал между вспышками, сек
-MUSIC_BRIGHTNESS=color    # color | register
 MUSIC_COLOR=art           # art | spectrum
-
-ART_MIN_VALUE=32
-ART_MIN_SATURATION=0.0
-ART_SATURATION_BOOST=1.0
 
 SYSTEM_SOURCE=cpu         # cpu | temp | battery | ram | all
 DEVICE=""                 # клавиатура для keys; пусто = встроенная
 ```
 
-Частые подстройки:
+Частые подстройки: мигает часто — увеличь `MUSIC_MIN_GAP`; пропускает
+удары — уменьши `MUSIC_FLUX_RANGE`; мало контраста — подними
+`MUSIC_BASS_GAIN`; бас перевешивает — `MUSIC_WEIGHTING=a`.
 
-- слишком часто мигает — увеличьте `MUSIC_MIN_GAP` или `MUSIC_FLUX_THRESHOLD`;
-- пропускает удары — уменьшите `MUSIC_FLUX_RANGE` или `MUSIC_FLUX_THRESHOLD`;
-- мало контраста — `MUSIC_IDLE` ниже, `MUSIC_BASS_GAIN` выше;
-- бас перевешивает — оставьте `MUSIC_WEIGHTING=a`; наоборот —
-  `MUSIC_WEIGHTING=none`;
-- в спокойных треках темно — поднимите `MUSIC_MID_GAIN` / `MUSIC_HIGH_GAIN`
-  или верните `MUSIC_BANDS=energy`.
+## Что внутри
 
-## Зависимости
+```
+files/            kbdlight, kbdlight-react, kbdlight-tui, kbdlightd,
+                  kbdlight-anim, systemd-юниты, udev-правила
+source/           пропатченный clevo-keyboard 3.2.10 (DKMS)
+patch-0x26.patch  патч отдельно
+config.example    полный конфиг
+setup.sh          установка драйвера + userspace
+```
 
-- `dkms`, `base-devel`, заголовки ядра (`linux-headers` /
-  `linux-zen-headers`);
-- `python`, `python-numpy`, `python-pillow`;
-- `playerctl` — обложка и название трека;
-- PipeWire + `pw-cat`, `pactl` (libpulse) — захват звука;
-- `less`/`nano`/`$EDITOR` — необязательно, для правки конфига из TUI.
-
-`cava` больше не нужен.
-
-## Как это работает
-
-Прошивка возвращает `KBTP = 0x26`, а в EC есть три набора цветовых регистров
-(`KLCR/KLCG/KLCB`, `KMCR/KMCG/KMCB`, `KRCR/KRCG/KRCB`) — то есть 3-зонный
-RGB. Драйвер не создаёт LED только потому, что не знает этот тип. В
-`source/src/clevo_leds.h` перед разбором типа добавлено:
+Патч в `source/src/clevo_leds.h`:
 
 ```c
 if (clevo_kb_backlight_type == 0x26) {
@@ -210,40 +109,24 @@ if (clevo_kb_backlight_type == 0x26) {
 }
 ```
 
-Дальше всё идёт через штатный ACPI `_DSM` (тот же путь, что у Windows
-Control Center), без сырых записей в EC. Прошивка не трогается. DKMS
+Дальше — штатный ACPI `_DSM`, прошивка не модифицируется. DKMS
 пересобирает модуль при обновлении ядра.
-
-## Если прошивка вернёт другой тип
-
-```bash
-sudo dmesg | grep -E 'Keyboard backlight type|GET_SPECS'
-```
-
-Если тип отличается — добавьте его в тот же `if` в
-`source/src/clevo_leds.h`, затем:
-
-```bash
-cd source
-sudo dkms remove -m tuxedo-keyboard -v 3.2.10 --all
-sudo make dkmsinstall
-sudo modprobe -r clevo_acpi tuxedo_keyboard
-sudo modprobe clevo_acpi
-```
 
 ## Диагностика
 
-| Симптом | Что проверить |
+| Симптом | Куда смотреть |
 |---|---|
-| нет `/sys/class/leds/rgb:kbd_backlight` | `dmesg`, загружен ли `clevo_acpi`; тип подсветки |
+| нет LED-устройства | `sudo dmesg`, загружен ли `clevo_acpi` |
 | сервис не стартует | `systemctl --user status kbdlight-react`, `journalctl --user -u kbdlight-react` |
-| нет доступа к LED | udev-правило и группа `users`; `ls -l /sys/class/leds/rgb:kbd_backlight/` |
-| `keys` не реагирует | право читать `/dev/input/event*` (правило `99-kbdlight-input.rules`) |
-| `music` молчит | `pactl get-default-sink`, `playerctl status`, наличие `pw-cat` и `python-numpy` |
-| нет цвета обложки | у плеера нет `mpris:artUrl`; включите `MUSIC_COLOR=spectrum` |
-| после обновления ядра LED пропал | `dkms status`, пересобрать модуль |
+| нет доступа к LED | udev-правило, группа `users` |
+| `keys` не реагирует | правило `99-kbdlight-input.rules` |
+| `music` молчит | `pactl get-default-sink`, `playerctl status`, `pw-cat`, `python-numpy` |
+| пропал после обновления ядра | `dkms status`, пересобрать модуль |
 
-## Полный откат
+Другой тип подсветки в `dmesg` — добавь его в тот же `if`, затем
+`sudo dkms remove -m tuxedo-keyboard -v 3.2.10 --all && sudo make dkmsinstall`.
+
+## Откат
 
 ```bash
 systemctl --user disable --now kbdlight-react
@@ -251,38 +134,22 @@ sudo systemctl disable --now kbd-backlight kbdlightd
 sudo dkms remove -m tuxedo-keyboard -v 3.2.10 --all
 sudo rm -rf /usr/src/tuxedo-keyboard-3.2.10
 sudo rm -f /usr/local/bin/kbdlight /usr/local/bin/kbdlightd \
-           /usr/local/bin/kbdlight-anim /usr/local/bin/kbdlight-react \
-           /usr/local/bin/kbdlight-tui
+  /usr/local/bin/kbdlight-anim /usr/local/bin/kbdlight-react \
+  /usr/local/bin/kbdlight-tui
 sudo rm -f /etc/systemd/system/kbd-backlight.service \
-           /etc/systemd/system/kbdlightd.service \
-           /etc/systemd/user/kbdlight-react.service
+  /etc/systemd/system/kbdlightd.service \
+  /etc/systemd/user/kbdlight-react.service
 sudo rm -f /etc/systemd/system-sleep/kbd-backlight
 sudo rm -f /etc/udev/rules.d/99-clevo-kbd-backlight.rules \
-           /etc/udev/rules.d/99-kbdlight-input.rules
+  /etc/udev/rules.d/99-kbdlight-input.rules
 sudo rm -f /etc/modules-load.d/clevo-backlight.conf
 sudo rm -rf /var/lib/kbd-backlight /etc/kbd-backlight.conf
 rm -rf ~/.config/kbdlight
-sudo udevadm control --reload-rules
-sudo systemctl daemon-reload
+sudo udevadm control --reload-rules && sudo systemctl daemon-reload
 ```
-
-После отката подсветка управляется только прошивкой (Fn-клавиши), как до
-установки.
 
 ## Лицензия
 
-GPL-3.0 — см. [`LICENSE`](LICENSE). Драйвер в `source/` — форк
+GPL-3.0, см. [`LICENSE`](LICENSE). Драйвер — форк
 [`wessel-novacustom/clevo-keyboard`](https://github.com/wessel-novacustom/clevo-keyboard)
-3.2.10 (GPL-3.0), userspace-скрипты распространяются на тех же условиях.
-
-## Благодарности
-
-- [wessel-novacustom/clevo-keyboard](https://github.com/wessel-novacustom/clevo-keyboard)
-  и `tuxedo-keyboard` — база драйвера.
-- Сообществу Clevo/TUXEDO за описания EC-регистров.
-
----
-
-Проект делался под конкретный ноутбук. На других моделях с типом `0x26`
-скорее всего заработает, но проверяйте `dmesg` и не блокируйте себе загрузку:
-все изменения обратимы, прошивка не модифицируется.
+3.2.10.
