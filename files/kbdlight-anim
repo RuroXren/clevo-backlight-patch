@@ -1,0 +1,334 @@
+#!/usr/bin/env python3
+"""Smooth software effects for the Clevo keyboard backlight.
+
+The keyboard is physically single-zone, so effects animate the whole
+keyboard: color, brightness, or both.
+
+Usage:
+    kbdlight-anim list
+    kbdlight-anim <effect> [speed]
+
+    speed is a multiplier for the frame delay (default 1.0):
+      <1 faster, >1 slower.  Example: kbdlight-anim rainbow 0.5
+
+Effects:
+    rainbow   smooth hue cycle
+    breathe   fade the saved color in and out
+    pulse     color + brightness throb
+    fire      warm random flicker
+    candle    slow, calm warm flicker
+    police    red / blue alternating
+    ocean     slow blue-cyan drift
+    aurora    drifting green-blue-violet
+    sparkle   dim base with random white flashes
+    temp      color follows CPU temperature (blue = cool, red = hot)
+
+Ctrl+C stops the effect and restores the saved backlight state.
+"""
+
+import colorsys
+import glob
+import math
+import os
+import random
+import sys
+import time
+
+STATE = "/var/lib/kbd-backlight/state"
+LED_GLOB = "/sys/class/leds/rgb:kbd_backlight*"
+LOCK = "/tmp/kbdlight-anim.lock"
+
+DEFAULT_DELAY = 0.04
+
+
+# ---------------------------------------------------------------- LED access
+
+def find_leds():
+    return [
+        p
+        for p in sorted(glob.glob(LED_GLOB))
+        if os.path.exists(os.path.join(p, "brightness"))
+    ]
+
+
+def write(path, value):
+    try:
+        with open(path, "w") as f:
+            f.write(str(value))
+    except OSError:
+        pass
+
+
+def apply(rgb, brightness, leds):
+    color = "%d %d %d" % rgb
+    for led in leds:
+        write(os.path.join(led, "multi_intensity"), color)
+        write(os.path.join(led, "brightness"), brightness)
+
+
+def snapshot(leds):
+    """Remember exactly what the keyboard looks like right now."""
+    color = (255, 255, 255)
+    brightness = 255
+    try:
+        with open(os.path.join(leds[0], "multi_intensity")) as f:
+            parts = f.read().split()
+            if len(parts) == 3 and all(p.isdigit() for p in parts):
+                color = tuple(min(255, int(p)) for p in parts)
+        with open(os.path.join(leds[0], "brightness")) as f:
+            value = f.read().strip()
+            if value.isdigit():
+                brightness = min(255, int(value))
+    except OSError:
+        pass
+    return color, brightness
+
+
+def restore(leds, saved):
+    """Put back the color/brightness captured before the effect started."""
+    apply(saved[0], saved[1], leds)
+
+
+# ------------------------------------------------------------------- helpers
+
+def hsv(h, s=1.0, v=1.0):
+    r, g, b = colorsys.hsv_to_rgb(h % 1.0, max(0.0, min(1.0, s)),
+                                  max(0.0, min(1.0, v)))
+    return int(r * 255), int(g * 255), int(b * 255)
+
+
+def lerp(a, b, t):
+    return a + (b - a) * t
+
+
+def saved_color():
+    try:
+        with open(STATE) as f:
+            for line in f:
+                if line.startswith("COLOR"):
+                    parts = line.partition("=")[2].strip().strip('"').split()
+                    if len(parts) == 3 and all(p.isdigit() for p in parts):
+                        return tuple(min(255, int(p)) for p in parts)
+    except OSError:
+        pass
+    return (255, 255, 255)
+
+
+def cpu_temp():
+    best = None
+    for path in glob.glob("/sys/class/hwmon/hwmon*/name"):
+        try:
+            with open(path) as f:
+                if f.read().strip() not in ("coretemp", "k10temp", "zenpower"):
+                    continue
+        except OSError:
+            continue
+        base = os.path.dirname(path)
+        for t in glob.glob(os.path.join(base, "temp*_input")):
+            try:
+                with open(t) as f:
+                    value = int(f.read().strip()) / 1000.0
+            except (OSError, ValueError):
+                continue
+            if best is None or value > best:
+                best = value
+    return best
+
+
+# ------------------------------------------------------------------- effects
+
+def fx_rainbow(speed):
+    hue = 0.0
+    while True:
+        yield hsv(hue), 255, DEFAULT_DELAY * speed
+        hue = (hue + 0.004) % 1.0
+
+
+def fx_breathe(speed):
+    base = saved_color()
+    i = 0.0
+    while True:
+        level = 0.06 + 0.94 * (0.5 - 0.5 * math.cos(i))
+        yield base, max(8, int(level * 255)), DEFAULT_DELAY * speed
+        i += 0.035
+
+
+def fx_pulse(speed):
+    base = saved_color()
+    r, g, b = (c / 255.0 for c in base)
+    h, s, _ = colorsys.rgb_to_hsv(r, g, b)
+    i = 0.0
+    while True:
+        level = 0.15 + 0.85 * (0.5 - 0.5 * math.cos(i))
+        color = hsv(h + 0.03 * math.sin(i * 0.5), max(0.35, s), 1.0)
+        yield color, max(10, int(level * 255)), DEFAULT_DELAY * speed
+        i += 0.07
+
+
+def fx_fire(speed):
+    level = 0.6
+    while True:
+        level = min(1.0, max(0.15, level + random.uniform(-0.28, 0.24)))
+        warm = level * 0.45
+        color = (255, int(lerp(40, 190, warm)), int(lerp(0, 40, warm)))
+        yield color, int(level * 255), 0.03 * speed
+
+
+def fx_candle(speed):
+    level = 0.55
+    i = 0.0
+    while True:
+        level += random.uniform(-0.05, 0.05)
+        level = min(0.75, max(0.3, level))
+        sway = 0.5 + 0.5 * math.sin(i * 0.4)
+        color = (255, int(lerp(95, 155, sway)), int(lerp(10, 45, sway)))
+        yield color, int(level * 255), 0.05 * speed
+        i += 0.06
+
+
+def fx_police(speed):
+    red = (255, 0, 0)
+    blue = (0, 30, 255)
+    while True:
+        for first, second in ((red, blue), (blue, red)):
+            for step in range(8):
+                t = step / 8.0
+                c = tuple(int(lerp(first[k], second[k], t)) for k in range(3))
+                yield c, 255, 0.055 * speed
+            yield first, 255, 0.22 * speed
+            yield (0, 0, 0), 0, 0.07 * speed
+
+
+def fx_ocean(speed):
+    i = 0.0
+    while True:
+        hue = 0.52 + 0.08 * math.sin(i * 0.15)
+        level = 0.35 + 0.65 * (0.5 - 0.5 * math.cos(i * 0.35))
+        yield hsv(hue, 0.95, 1.0), max(20, int(level * 255)), DEFAULT_DELAY * speed
+        i += 0.035
+
+
+def fx_aurora(speed):
+    i = 0.0
+    while True:
+        hue = 0.42 + 0.18 * math.sin(i * 0.09) + 0.10 * math.sin(i * 0.23)
+        level = 0.3 + 0.7 * (0.5 - 0.5 * math.cos(i * 0.17))
+        yield hsv(hue, 0.85, 1.0), max(15, int(level * 255)), DEFAULT_DELAY * speed
+        i += 0.03
+
+
+def fx_sparkle(speed):
+    base = (10, 14, 40)
+    glow = 0.0
+    while True:
+        if random.random() < 0.12:
+            glow = 1.0
+        glow *= 0.82
+        color = tuple(int(lerp(base[k], 255, glow)) for k in range(3))
+        yield color, int(40 + 215 * glow), 0.03 * speed
+
+
+def fx_temp(speed):
+    while True:
+        temp = cpu_temp()
+        if temp is None:
+            yield (255, 255, 255), 255, 0.5
+            continue
+        t = max(0.0, min(1.0, (temp - 40.0) / 55.0))  # 40C..95C
+        # blue -> cyan -> green -> yellow -> red
+        hue = (2.0 / 3.0) * (1.0 - t)
+        yield hsv(hue, 1.0, 1.0), 255, 0.25 * speed
+
+
+EFFECTS = {
+    "rainbow": fx_rainbow,
+    "breathe": fx_breathe,
+    "pulse": fx_pulse,
+    "fire": fx_fire,
+    "candle": fx_candle,
+    "police": fx_police,
+    "ocean": fx_ocean,
+    "aurora": fx_aurora,
+    "sparkle": fx_sparkle,
+    "temp": fx_temp,
+}
+
+
+# ---------------------------------------------------------------------- main
+
+def acquire_lock():
+    try:
+        fd = os.open(LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        try:
+            with open(LOCK) as f:
+                pid = int(f.read().strip())
+            os.kill(pid, 0)
+        except (OSError, ValueError):
+            os.unlink(LOCK)
+            return acquire_lock()
+        return None
+    os.write(fd, str(os.getpid()).encode())
+    os.close(fd)
+    return LOCK
+
+
+def release_lock(lock):
+    try:
+        os.unlink(lock)
+    except OSError:
+        pass
+
+
+def main():
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+
+    effect = sys.argv[1].lower()
+
+    if effect == "list":
+        for name in EFFECTS:
+            print(name)
+        return 0
+
+    if effect not in EFFECTS:
+        print("unknown effect: %s (try: kbdlight-anim list)" % effect,
+              file=sys.stderr)
+        return 1
+
+    try:
+        speed = float(sys.argv[2]) if len(sys.argv) > 2 else 1.0
+        if speed <= 0:
+            raise ValueError
+    except ValueError:
+        print("speed must be a positive number", file=sys.stderr)
+        return 1
+
+    leds = find_leds()
+    if not leds:
+        print("kbdlight-anim: no keyboard LED found "
+              "(driver not loaded?)", file=sys.stderr)
+        return 1
+
+    lock = acquire_lock()
+    if lock is None:
+        print("kbdlight-anim: already running (stop it with Ctrl+C first)",
+              file=sys.stderr)
+        return 1
+
+    saved = snapshot(leds)
+    try:
+        for color, brightness, delay in EFFECTS[effect](speed):
+            apply(color, brightness, leds)
+            time.sleep(delay)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        restore(leds, saved)
+        release_lock(lock)
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

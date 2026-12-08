@@ -1,0 +1,12 @@
+[Unit]
+Description=Apply Clevo keyboard backlight color and brightness
+After=systemd-modules-load.service
+Wants=systemd-modules-load.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/kbdlight apply
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target

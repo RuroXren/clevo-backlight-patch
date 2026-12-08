@@ -1,0 +1,89 @@
+#!/bin/bash
+# Clevo keyboard backlight control (tuxedo_keyboard driver, RGB zones)
+# Usage:
+#   kbdlight                 -> white, full brightness
+#   kbdlight on | off
+#   kbdlight level 0-255
+#   kbdlight color R G B
+#   kbdlight color RRGGBB
+#   kbdlight status | apply
+#
+# The last chosen state is saved to /var/lib/kbd-backlight/state
+# and restored at boot and after resume.
+
+CONF=/etc/kbd-backlight.conf
+STATE=/var/lib/kbd-backlight/state
+MODE_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/kbdlight"
+MODE_FILE="$MODE_DIR/mode"
+
+if [[ -r "$STATE" ]]; then
+    source "$STATE"
+elif [[ -r "$CONF" ]]; then
+    source "$CONF"
+fi
+COLOR=${COLOR:-"255 255 255"}
+BRIGHTNESS=${BRIGHTNESS:-255}
+
+get_leds() {
+    local i
+    for i in $(seq 1 50); do
+        LEDS=(/sys/class/leds/rgb:kbd_backlight*)
+        [[ -e "${LEDS[0]}/brightness" ]] && return 0
+        sleep 0.1
+    done
+    return 1
+}
+
+save_state() {
+    { printf 'COLOR="%s"\nBRIGHTNESS="%s"\n' "$COLOR" "$BRIGHTNESS" > "$STATE"; } 2>/dev/null || true
+}
+
+apply() {
+    local l
+    get_leds || { echo "kbdlight: keyboard LED not found (driver not loaded?)" >&2; return 1; }
+    for l in "${LEDS[@]}"; do
+        [[ -w "$l/brightness" ]] || continue
+        printf '%s\n' "$COLOR" > "$l/multi_intensity" 2>/dev/null
+        printf '%s\n' "$BRIGHTNESS" > "$l/brightness" 2>/dev/null
+    done
+}
+
+case "$1" in
+    ""|on)   COLOR="255 255 255"; BRIGHTNESS=255; apply; save_state ;;
+    off)     BRIGHTNESS=0; apply; save_state ;;
+    level)   BRIGHTNESS="$2"; apply; save_state ;;
+    color)
+        if [[ $# -eq 2 ]]; then
+            hex=${2#\#}
+            COLOR="$((16#${hex:0:2})) $((16#${hex:2:2})) $((16#${hex:4:2}))"
+        else
+            COLOR="$2 $3 $4"
+        fi
+        apply; save_state ;;
+    apply)   apply ;;
+    mode)
+        mode="${2:-}"
+        if [[ -z "$mode" ]]; then
+            [[ -r "$MODE_FILE" ]] && cat "$MODE_FILE" || echo static
+            exit 0
+        fi
+        case "$mode" in
+            static|keys|music|system) ;;
+            *) echo "mode: static | keys | music | system" >&2; exit 1 ;;
+        esac
+        mkdir -p "$MODE_DIR"
+        printf '%s\n' "$mode" > "$MODE_FILE"
+        systemctl --user start kbdlight-react 2>/dev/null || true
+        echo "$mode" ;;
+    ui)      exec kbdlight-tui ;;
+    status)
+        get_leds || { echo "kbdlight: keyboard LED not found" >&2; exit 1; }
+        for l in "${LEDS[@]}"; do
+            [[ -e "$l/brightness" ]] || continue
+            echo "$l brightness=$(cat "$l/brightness") color=$(cat "$l/multi_intensity")"
+        done
+        echo "saved: color=$COLOR brightness=$BRIGHTNESS" ;;
+    *)
+        echo "usage: kbdlight [on|off|level N|color R G B|color HEX|mode [static|keys|music|system]|ui|status]" >&2
+        exit 1 ;;
+esac

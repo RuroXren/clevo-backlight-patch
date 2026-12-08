@@ -1,0 +1,1365 @@
+#!/usr/bin/env python3
+"""Reactive keyboard backlight effects.
+
+The keyboard is single-zone, so a reaction lights the whole keyboard.
+
+Usage:
+    kbdlight-react list
+    kbdlight-react daemon              # one service, follows the mode file
+    kbdlight-react static|keys|music|system [options]
+    kbdlight-react set-mode MODE
+
+Modes:
+    static   saved color/brightness, nothing animated
+    keys     lights up on key presses, fades while idle
+    music    listens to the default output: bass/treble -> color, loudness -> brightness
+    system   reacts to CPU load/temperature or battery charge
+
+Keys mode:
+    --color "R G B"   fixed color instead of drifting hue
+    --idle 0.15       idle brightness as a fraction of the saved one
+    --gain 0.38       brightness added per key press (0..1)
+    --device PATH     input device (default: built-in AT keyboard)
+    --stdin           test mode: read characters from stdin as key presses
+
+Music mode:
+    --idle 0.08          brightness while silent (0..1)
+    --sensitivity 1.0    how strongly sound drives brightness
+    --release 0.10       fade-out time in seconds (smaller = snappier)
+    --range 14           loudness range in dB mapped to full brightness
+    --punch 0.35         extra brightness on beats (0..1)
+    --brightness color   apply loudness to color (default) or brightness register
+    --device NAME        audio sink/monitor (default: default sink monitor)
+
+System mode:
+    --source cpu|temp|battery|ram|all
+                        what to follow (default: SYSTEM_SOURCE)
+
+Ctrl+C stops a mode and restores the saved color/brightness.
+
+Other modes are stubs for now (notify, volume).
+"""
+
+import colorsys
+import glob
+import hashlib
+import math
+import os
+import select
+import signal
+import subprocess
+import sys
+import threading
+import time
+import urllib.parse
+import urllib.request
+
+STATE = "/var/lib/kbd-backlight/state"
+LED_GLOB = "/sys/class/leds/rgb:kbd_backlight*"
+LOCK = "/tmp/kbdlight-react.lock"
+KEYBOARD_NAME = "AT Translated Set 2 keyboard"
+FRAME = 1.0 / 30.0
+CONFIG_DIR = os.path.expanduser("~/.config/kbdlight")
+CONFIG = os.path.join(CONFIG_DIR, "config")
+OLD_CONFIG = os.path.expanduser("~/.config/kbdlight-react.conf")
+MODE_FILE = os.path.join(CONFIG_DIR, "mode")
+MODES = ("static", "keys", "music", "system")
+
+CONFIG_DEFAULTS = {
+    "COLOR": "auto",
+    "IDLE": "0.15",
+    "FADE": "0.45",
+    "HUE_STEP": "0.018",
+    "GAIN": "0.38",
+    "MUSIC_IDLE": "0.08",
+    "MUSIC_SENSITIVITY": "1.0",
+    "MUSIC_ATTACK": "0.04",
+    "MUSIC_RELEASE": "0.10",
+    "MUSIC_RANGE": "14",
+    "MUSIC_ADAPT": "20",
+    "MUSIC_PUNCH": "0.35",
+    "MUSIC_BANDS": "on",
+    "MUSIC_FLUX_RANGE": "10",
+    "MUSIC_FLUX_THRESHOLD": "0.12",
+    "MUSIC_FLUX_ADAPT": "1.5",
+    "MUSIC_MIN_GAP": "0.12",
+    "MUSIC_WEIGHTING": "a",
+    "MUSIC_BASS_GAIN": "1.10",
+    "MUSIC_MID_GAIN": "0.25",
+    "MUSIC_HIGH_GAIN": "0.10",
+    "MUSIC_BAND_RANGE": "8",
+    "MUSIC_BAND_ADAPT": "6",
+    "MUSIC_BRIGHTNESS": "color",
+    "MUSIC_COLOR": "art",
+    "ART_MIN_VALUE": "32",
+    "ART_MIN_SATURATION": "0.0",
+    "ART_SATURATION_BOOST": "1.0",
+    "SYSTEM_SOURCE": "cpu",
+    "DEVICE": "",
+}
+
+CONFIG_TEMPLATE = """\
+# kbdlight-react settings. Applied on start; restart the service after editing.
+#   systemctl --user restart kbdlight-react
+
+# auto = color drifts on every key press; or a fixed color like "0 200 255"
+COLOR="auto"
+
+# brightness while idle, as a fraction of the saved brightness (0..1)
+IDLE=0.15
+
+# seconds for the glow to fade after you stop typing
+FADE=0.45
+
+# how far the hue moves on each key press (auto color only)
+HUE_STEP=0.018
+
+# brightness gained per key press (0..1, added to the current glow)
+GAIN=0.38
+
+# --- music mode ---
+# brightness while silent, as a fraction of the saved brightness
+MUSIC_IDLE=0.08
+
+# how strongly sound drives brightness (1.0 = default)
+MUSIC_SENSITIVITY=1.0
+
+# reaction speed in seconds (smaller = snappier, larger = smoother)
+MUSIC_ATTACK=0.04
+MUSIC_RELEASE=0.10
+
+# loudness range in dB that maps to full brightness (smaller = more contrast)
+MUSIC_RANGE=14
+
+# seconds for auto-gain to adapt to the overall loudness
+# (large = dynamics stay stable within a track)
+MUSIC_ADAPT=20
+
+# beat punch: extra brightness on sudden loud transients (0..1)
+MUSIC_PUNCH=0.35
+
+# split into bands: kick -> pulse, mids -> melody, highs -> hats/snare
+# on = react to onsets (flux), energy = react to level, off = legacy
+MUSIC_BANDS=on
+MUSIC_FLUX_RANGE=10
+MUSIC_FLUX_THRESHOLD=0.12
+MUSIC_FLUX_ADAPT=1.5
+MUSIC_MIN_GAP=0.12
+MUSIC_WEIGHTING=a
+MUSIC_BASS_GAIN=1.10
+MUSIC_MID_GAIN=0.25
+MUSIC_HIGH_GAIN=0.10
+MUSIC_BAND_RANGE=8
+MUSIC_BAND_ADAPT=6
+
+# how loudness is applied: color = dim the color (snappier on most firmware),
+# register = the brightness attribute
+MUSIC_BRIGHTNESS=color
+
+# where the color comes from: art = album cover accent color, spectrum = bass/treble
+MUSIC_COLOR=art
+
+# --- cover art color extraction ---
+# pixels darker than this (0..255) count as black and are ignored
+ART_MIN_VALUE=32
+
+# 0 = white/gray also counts; 0.2 = only colored pixels
+ART_MIN_SATURATION=0.0
+
+# >1 makes the picked color more saturated; 1.0 = as is
+ART_SATURATION_BOOST=1.0
+
+# --- system mode ---
+# what to react to: cpu (load), temp (CPU temperature), battery (charge)
+SYSTEM_SOURCE=cpu
+
+# input device; empty = built-in AT keyboard
+DEVICE=""
+"""
+
+STUBS = {
+    "notify": "blink on desktop notifications (D-Bus)",
+    "volume": "react to the system volume level",
+}
+
+PLANNED = sorted(STUBS)
+
+
+# ---------------------------------------------------------------- LED access
+
+def find_leds():
+    return [
+        p
+        for p in sorted(glob.glob(LED_GLOB))
+        if os.path.exists(os.path.join(p, "brightness"))
+    ]
+
+
+def write(path, value):
+    try:
+        with open(path, "w") as f:
+            f.write(str(value))
+    except OSError:
+        pass
+
+
+def apply(rgb, brightness, leds):
+    color = "%d %d %d" % rgb
+    for led in leds:
+        write(os.path.join(led, "multi_intensity"), color)
+        write(os.path.join(led, "brightness"), brightness)
+
+
+def snapshot(leds):
+    color = (255, 255, 255)
+    brightness = 255
+    try:
+        with open(os.path.join(leds[0], "multi_intensity")) as f:
+            parts = f.read().split()
+            if len(parts) == 3 and all(p.isdigit() for p in parts):
+                color = tuple(min(255, int(p)) for p in parts)
+        with open(os.path.join(leds[0], "brightness")) as f:
+            value = f.read().strip()
+            if value.isdigit():
+                brightness = min(255, int(value))
+    except OSError:
+        pass
+    return color, brightness
+
+
+def restore(leds, saved):
+    apply(saved[0], saved[1], leds)
+
+
+def saved_brightness():
+    """Brightness persisted by kbdlight / kbdlightd (0 if unknown)."""
+    try:
+        with open(STATE) as f:
+            for line in f:
+                if line.startswith("BRIGHTNESS"):
+                    value = line.partition("=")[2].strip().strip('"')
+                    if value.isdigit():
+                        return min(255, int(value))
+    except OSError:
+        pass
+    return 0
+
+
+def hsv(h, s=1.0, v=1.0):
+    if not math.isfinite(h):
+        h = 0.0
+    h = h % 1.0
+    i = int(h * 6.0)
+    f = h * 6.0 - i
+    p = v * (1.0 - s)
+    q = v * (1.0 - s * f)
+    t = v * (1.0 - s * (1.0 - f))
+    i %= 6
+    r, g, b = ((v, t, p), (q, v, p), (p, v, t),
+               (p, q, v), (t, p, v), (v, p, q))[i]
+    return int(r * 255), int(g * 255), int(b * 255)
+
+
+# --------------------------------------------------------------- input access
+
+def find_keyboard(path=None):
+    if path:
+        return path
+    import evdev
+
+    for node in evdev.list_devices():
+        try:
+            dev = evdev.InputDevice(node)
+        except OSError:
+            continue
+        if dev.name == KEYBOARD_NAME:
+            p = dev.path
+            dev.close()
+            return p
+    return None
+
+
+def key_events(device, stdin_mode):
+    """Yield nothing on every key press; caller only needs the wakeup."""
+    if stdin_mode:
+        while True:
+            r, _, _ = select.select([sys.stdin], [], [], FRAME)
+            if not r:
+                yield False
+                continue
+            data = os.read(sys.stdin.fileno(), 64)
+            if not data:
+                return
+            yield True
+
+    import evdev
+
+    dev = evdev.InputDevice(device)
+    try:
+        while True:
+            r, _, _ = select.select([dev.fd], [], [], FRAME)
+            if not r:
+                yield False
+                continue
+            pressed = False
+            for event in dev.read():
+                if event.type == evdev.ecodes.EV_KEY and event.value == 1:
+                    pressed = True
+            yield pressed
+    finally:
+        dev.close()
+
+
+class KeyReactor:
+    def __init__(self, leds, saved, fixed_color, idle, fade, hue_step, gain):
+        self.leds = leds
+        self.color = fixed_color
+        self.hue = 0.0
+        self.energy = 0.0
+        self.fade = max(0.05, fade)
+        self.hue_step = hue_step
+        self.gain = max(0.0, min(1.0, gain))
+        self.idle = idle
+        self.saved = saved
+        self.top = max(8, saved[1], saved_brightness())
+        self.base = max(8, int(self.top * idle))
+        self.last = time.monotonic()
+        self.last_check = self.last
+
+    def refresh(self):
+        now = time.monotonic()
+        if now - self.last_check < 0.5:
+            return
+        self.last_check = now
+        top = max(8, self.saved[1], saved_brightness())
+        if top != self.top:
+            self.top = top
+            self.base = max(8, int(top * self.idle))
+
+    def press(self):
+        self.energy = min(1.0, self.energy + self.gain)
+        if self.color is None:
+            self.hue = (self.hue + self.hue_step) % 1.0
+
+    def update(self):
+        self.refresh()
+        now = time.monotonic()
+        dt = min(0.25, now - self.last)
+        self.last = now
+        self.energy *= pow(0.05, dt / self.fade)  # fade to 5% in `fade` seconds
+        if self.energy < 0.003:
+            self.energy = 0.0
+        brightness = self.base + int((self.top - self.base) * self.energy)
+        rgb = self.color if self.color else hsv(self.hue, 0.95, 1.0)
+        apply(rgb, brightness, self.leds)
+
+
+# ---------------------------------------------------------------------- modes
+
+def load_config():
+    values = dict(CONFIG_DEFAULTS)
+    created = False
+    if not os.path.exists(CONFIG):
+        try:
+            os.makedirs(CONFIG_DIR, exist_ok=True)
+            if os.path.exists(OLD_CONFIG):
+                with open(OLD_CONFIG) as src, open(CONFIG, "w") as dst:
+                    dst.write(src.read())
+            else:
+                with open(CONFIG, "w") as f:
+                    f.write(CONFIG_TEMPLATE)
+                created = True
+        except OSError:
+            pass
+    try:
+        with open(CONFIG) as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#") or "=" not in line:
+                    continue
+                key, _, value = line.partition("=")
+                key = key.strip().upper()
+                value = value.strip().strip('"').strip("'")
+                if key in values:
+                    values[key] = value
+    except OSError:
+        pass
+    return values, created
+
+
+def read_mode():
+    try:
+        with open(MODE_FILE) as f:
+            mode = f.read().strip().lower()
+    except OSError:
+        return "static"
+    return mode if mode in MODES else "static"
+
+
+def write_mode(mode):
+    try:
+        os.makedirs(CONFIG_DIR, exist_ok=True)
+        with open(MODE_FILE, "w") as f:
+            f.write(mode + "\n")
+        return True
+    except OSError:
+        return False
+
+
+def apply_state(leds):
+    """Apply the persisted static color/brightness."""
+    color = (255, 255, 255)
+    brightness = 255
+    try:
+        with open(STATE) as f:
+            for line in f:
+                if line.startswith("COLOR"):
+                    parts = line.partition("=")[2].strip().strip('"').split()
+                    if len(parts) == 3 and all(p.isdigit() for p in parts):
+                        color = tuple(min(255, int(p)) for p in parts)
+                elif line.startswith("BRIGHTNESS"):
+                    value = line.partition("=")[2].strip().strip('"')
+                    if value.isdigit():
+                        brightness = min(255, int(value))
+    except OSError:
+        pass
+    apply(color, brightness, leds)
+
+
+def mode_keys(args):
+    config, created = load_config()
+    if created:
+        print("created %s" % CONFIG, file=sys.stderr)
+
+    color_cfg = config["COLOR"].lower()
+    fixed_color = None
+    if color_cfg not in ("", "auto"):
+        parts = color_cfg.replace(",", " ").split()
+        if len(parts) == 3 and all(p.isdigit() for p in parts):
+            fixed_color = tuple(min(255, int(p)) for p in parts)
+
+    try:
+        idle = float(config["IDLE"])
+        fade = float(config["FADE"])
+        hue_step = float(config["HUE_STEP"])
+        gain = float(config["GAIN"])
+    except ValueError:
+        print("bad values in %s, using defaults" % CONFIG, file=sys.stderr)
+        idle, fade, hue_step, gain = 0.15, 0.45, 0.018, 0.38
+
+    device = config["DEVICE"] or None
+    stdin_mode = False
+
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--color" and i + 1 < len(args):
+            parts = args[i + 1].replace(",", " ").split()
+            if len(parts) != 3 or not all(p.isdigit() for p in parts):
+                print("--color needs three numbers 0-255", file=sys.stderr)
+                return 1
+            fixed_color = tuple(min(255, int(p)) for p in parts)
+            i += 2
+        elif arg == "--idle" and i + 1 < len(args):
+            try:
+                idle = float(args[i + 1])
+                if not 0.0 <= idle <= 1.0:
+                    raise ValueError
+            except ValueError:
+                print("--idle must be between 0 and 1", file=sys.stderr)
+                return 1
+            i += 2
+        elif arg == "--gain" and i + 1 < len(args):
+            try:
+                gain = float(args[i + 1])
+                if not 0.0 <= gain <= 1.0:
+                    raise ValueError
+            except ValueError:
+                print("--gain must be between 0 and 1", file=sys.stderr)
+                return 1
+            i += 2
+        elif arg == "--device" and i + 1 < len(args):
+            device = args[i + 1]
+            i += 2
+        elif arg == "--stdin":
+            stdin_mode = True
+            i += 1
+        else:
+            print("unknown option: %s" % arg, file=sys.stderr)
+            return 1
+
+    leds = find_leds()
+    if not leds:
+        print("kbdlight-react: no keyboard LED found", file=sys.stderr)
+        return 1
+
+    device = find_keyboard(device)
+    if device is None and not stdin_mode:
+        print("kbdlight-react: keyboard not found, check `--device`", file=sys.stderr)
+        return 1
+
+    lock = acquire_lock()
+    if lock is None:
+        print("kbdlight-react: already running", file=sys.stderr)
+        return 1
+
+    saved = snapshot(leds)
+    reactor = KeyReactor(leds, saved, fixed_color, idle, fade, hue_step, gain)
+    try:
+        for pressed in key_events(device, stdin_mode):
+            if pressed:
+                reactor.press()
+            reactor.update()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        restore(leds, saved)
+        release_lock(lock)
+    return 0
+
+
+def a_weighting(freqs):
+    """A-weighting curve normalized to 1 kHz (perceptual loudness)."""
+    import numpy as np
+    f = np.asarray(freqs, dtype=np.float64)
+    f2 = f * f
+
+    def curve(x):
+        return ((12194.0 ** 2) * (x ** 2)) / (
+            (x + 20.6 ** 2)
+            * np.sqrt((x + 107.7 ** 2) * (x + 737.9 ** 2))
+            * (x + 12194.0 ** 2))
+
+    ref = curve(1000.0 ** 2)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        weights = curve(f2) / ref
+    return np.nan_to_num(weights, nan=0.0, posinf=0.0, neginf=0.0)
+
+
+def read_block(stream, size, timeout=0.4):
+    """Read up to size bytes; return early on timeout or EOF."""
+    chunks = []
+    got = 0
+    deadline = time.monotonic() + timeout
+    while got < size:
+        left = deadline - time.monotonic()
+        if left <= 0:
+            break
+        ready, _, _ = select.select([stream], [], [], left)
+        if not ready:
+            break
+        chunk = os.read(stream.fileno(), size - got)
+        if not chunk:
+            break
+        chunks.append(chunk)
+        got += len(chunk)
+    return b"".join(chunks)
+
+
+def current_player():
+    try:
+        names = subprocess.run(["playerctl", "-l"], capture_output=True,
+                               text=True, timeout=3).stdout.split()
+    except Exception:
+        return None
+    if not names:
+        return None
+    for name in names:
+        try:
+            status = subprocess.run(["playerctl", "-p", name, "status"],
+                                    capture_output=True, text=True,
+                                    timeout=3).stdout.strip().lower()
+        except Exception:
+            continue
+        if status == "playing":
+            return name
+    return names[0]
+
+
+def current_art_url():
+    player = current_player()
+    if not player:
+        return None
+    try:
+        url = subprocess.run(
+            ["playerctl", "-p", player, "metadata", "mpris:artUrl"],
+            capture_output=True, text=True, timeout=3).stdout.strip()
+    except Exception:
+        return None
+    return url or None
+
+
+def fetch_art(url):
+    """Return a local path with the cover art, downloading http(s) URLs."""
+    if not url:
+        return None
+    try:
+        parsed = urllib.parse.urlparse(url)
+    except ValueError:
+        return None
+    if parsed.scheme in ("http", "https"):
+        key = hashlib.sha1(url.encode("utf-8")).hexdigest()[:16]
+        cache = os.path.expanduser("~/.cache/kbdlight")
+        path = os.path.join(cache, "art-%s" % key)
+        if os.path.exists(path) and os.path.getsize(path) > 0:
+            return path
+        try:
+            os.makedirs(cache, exist_ok=True)
+            with urllib.request.urlopen(url, timeout=4) as resp:
+                data = resp.read(6 * 1024 * 1024)
+            if not data:
+                return None
+            tmp = path + ".tmp"
+            with open(tmp, "wb") as f:
+                f.write(data)
+            os.replace(tmp, path)
+            return path
+        except Exception:
+            return None
+    if parsed.scheme == "file":
+        path = urllib.parse.unquote(parsed.path)
+        return path if os.path.exists(path) else None
+    path = urllib.parse.unquote(url)
+    return path if os.path.exists(path) else None
+
+
+def extract_accent(path, min_value=32.0, min_saturation=0.0, boost=1.0):
+    """Pick the dominant color from an image, ignoring only dark pixels."""
+    try:
+        import numpy as np
+        from PIL import Image
+    except ImportError:
+        return None
+    try:
+        image = Image.open(path)
+        image.thumbnail((96, 96))
+        image = image.convert("RGB")
+    except Exception:
+        return None
+
+    pixels = np.asarray(image, dtype=np.float32).reshape(-1, 3)
+    if not pixels.size:
+        return None
+    mx = pixels.max(axis=1)
+    mn = pixels.min(axis=1)
+    sat = np.where(mx > 0, (mx - mn) / np.maximum(mx, 1e-6), 0.0)
+
+    mask = mx >= min_value
+    if min_saturation > 0:
+        mask &= sat >= min_saturation
+    if mask.sum() < 8:
+        mask = mx >= 8
+    if mask.sum() == 0:
+        return None
+
+    colors = pixels[mask]
+    if min_saturation > 0:
+        weights = (sat[mask] ** 1.5) * (0.35 + 0.65 * (mx[mask] / 255.0))
+    else:
+        weights = np.ones(colors.shape[0], dtype=np.float32)
+    quant = (colors // 16).astype(np.int32)
+    keys = quant[:, 0] * 256 + quant[:, 1] * 16 + quant[:, 2]
+    _, inverse = np.unique(keys, return_inverse=True)
+    totals = np.bincount(inverse, weights=weights)
+    if not totals.size:
+        return None
+    chosen = colors[inverse == int(np.argmax(totals))]
+    if not chosen.size:
+        return None
+
+    r, g, b = chosen.mean(axis=0) / 255.0
+    hue, sat_c, val = colorsys.rgb_to_hsv(r, g, b)
+    sat_c = max(0.0, min(1.0, sat_c * max(0.0, boost)))
+    val = max(0.60, min(1.0, val * 1.05))
+    r, g, b = colorsys.hsv_to_rgb(hue, sat_c, val)
+    return int(r * 255), int(g * 255), int(b * 255)
+
+
+class ArtWatcher(threading.Thread):
+    """Poll the current player's cover art and keep its accent color."""
+
+    def __init__(self, interval=3.0, options=None):
+        super().__init__(daemon=True)
+        self.interval = interval
+        self.options = options or {}
+        self._lock = threading.Lock()
+        self._url = None
+        self._color = None
+        self._stop = False
+
+    def run(self):
+        while not self._stop:
+            url = current_art_url()
+            if url != self._url:
+                color = None
+                if url:
+                    path = fetch_art(url)
+                    if path:
+                        color = extract_accent(path, **self.options)
+                with self._lock:
+                    self._url = url
+                    self._color = color
+            time.sleep(self.interval)
+
+    def color(self):
+        with self._lock:
+            return self._color
+
+    def stop(self):
+        self._stop = True
+
+
+def mode_music(args):
+    config, _ = load_config()
+    try:
+        idle = float(config["MUSIC_IDLE"])
+        sensitivity = float(config["MUSIC_SENSITIVITY"])
+        attack = float(config["MUSIC_ATTACK"])
+        release = float(config["MUSIC_RELEASE"])
+        range_db = float(config["MUSIC_RANGE"])
+        adapt = float(config["MUSIC_ADAPT"])
+        punch = float(config["MUSIC_PUNCH"])
+    except ValueError:
+        idle, sensitivity = 0.08, 1.0
+        attack, release = 0.04, 0.12
+        range_db, adapt, punch = 14.0, 20.0, 0.35
+    attack = max(0.005, attack)
+    release = max(0.005, release)
+    range_db = max(4.0, range_db)
+    adapt = max(1.0, adapt)
+    punch = max(0.0, min(1.0, punch))
+    bands_mode = config["MUSIC_BANDS"].strip().lower()
+    if bands_mode in ("on", "1", "true", "yes", ""):
+        bands_mode = "flux"
+    if bands_mode not in ("flux", "energy", "off"):
+        bands_mode = "flux"
+
+    def tune(key, default, low, high):
+        try:
+            value = float(config[key])
+        except (KeyError, ValueError):
+            return default
+        return max(low, min(high, value))
+
+    bass_gain = tune("MUSIC_BASS_GAIN", 1.10, 0.0, 2.0)
+    mid_gain = tune("MUSIC_MID_GAIN", 0.25, 0.0, 2.0)
+    high_gain = tune("MUSIC_HIGH_GAIN", 0.10, 0.0, 2.0)
+    band_range = tune("MUSIC_BAND_RANGE", 8.0, 3.0, 40.0)
+    band_adapt = tune("MUSIC_BAND_ADAPT", 6.0, 0.5, 60.0)
+    flux_range = tune("MUSIC_FLUX_RANGE", 10.0, 2.0, 40.0)
+    flux_threshold = tune("MUSIC_FLUX_THRESHOLD", 0.12, 0.0, 0.9)
+    flux_adapt = tune("MUSIC_FLUX_ADAPT", 1.5, 0.0, 5.0)
+    min_gap = tune("MUSIC_MIN_GAP", 0.12, 0.0, 2.0)
+    weighting = config["MUSIC_WEIGHTING"].strip().lower() in ("a", "on", "1", "true")
+    bands_on = bands_mode != "off"
+    brightness_mode = config["MUSIC_BRIGHTNESS"].lower()
+    if brightness_mode not in ("color", "register"):
+        brightness_mode = "color"
+    color_source = config["MUSIC_COLOR"].lower()
+    if color_source not in ("art", "spectrum"):
+        color_source = "art"
+
+    def art_float(key, default, low, high):
+        try:
+            value = float(config[key])
+        except (KeyError, ValueError):
+            return default
+        return max(low, min(high, value))
+
+    art_options = {
+        "min_value": art_float("ART_MIN_VALUE", 32.0, 0.0, 255.0),
+        "min_saturation": art_float("ART_MIN_SATURATION", 0.0, 0.0, 1.0),
+        "boost": art_float("ART_SATURATION_BOOST", 1.0, 0.0, 3.0),
+    }
+
+    device = "@DEFAULT_MONITOR@"
+
+    i = 0
+    while i < len(args):
+        arg = args[i]
+        if arg == "--idle" and i + 1 < len(args):
+            try:
+                idle = float(args[i + 1])
+                if not 0.0 <= idle <= 1.0:
+                    raise ValueError
+            except ValueError:
+                print("--idle must be between 0 and 1", file=sys.stderr)
+                return 1
+            i += 2
+        elif arg == "--sensitivity" and i + 1 < len(args):
+            try:
+                sensitivity = float(args[i + 1])
+                if sensitivity <= 0:
+                    raise ValueError
+            except ValueError:
+                print("--sensitivity must be positive", file=sys.stderr)
+                return 1
+            i += 2
+        elif arg == "--color-source" and i + 1 < len(args):
+            color_source = args[i + 1].lower()
+            if color_source not in ("art", "spectrum"):
+                print("--color-source must be art or spectrum", file=sys.stderr)
+                return 1
+            i += 2
+        elif arg == "--release" and i + 1 < len(args):
+            try:
+                release = max(0.005, float(args[i + 1]))
+            except ValueError:
+                print("--release needs seconds", file=sys.stderr)
+                return 1
+            i += 2
+        elif arg == "--brightness" and i + 1 < len(args):
+            brightness_mode = args[i + 1].lower()
+            if brightness_mode not in ("color", "register"):
+                print("--brightness must be color or register", file=sys.stderr)
+                return 1
+            i += 2
+        elif arg == "--range" and i + 1 < len(args):
+            try:
+                range_db = max(4.0, float(args[i + 1]))
+            except ValueError:
+                print("--range needs dB", file=sys.stderr)
+                return 1
+            i += 2
+        elif arg == "--punch" and i + 1 < len(args):
+            try:
+                punch = max(0.0, min(1.0, float(args[i + 1])))
+            except ValueError:
+                print("--punch must be 0..1", file=sys.stderr)
+                return 1
+            i += 2
+        elif arg == "--device" and i + 1 < len(args):
+            device = args[i + 1]
+            i += 2
+        else:
+            print("unknown option: %s" % arg, file=sys.stderr)
+            return 1
+
+    try:
+        import numpy as np
+    except ImportError:
+        print("kbdlight-react: music mode needs python-numpy", file=sys.stderr)
+        return 1
+
+    if device in ("", "@DEFAULT_MONITOR@", "default"):
+        try:
+            sink = subprocess.check_output(
+                ["pactl", "get-default-sink"], text=True).strip()
+        except Exception:
+            sink = ""
+        if not sink:
+            print("kbdlight-react: cannot find the default audio sink",
+                  file=sys.stderr)
+            return 1
+        device = sink
+    elif device.endswith(".monitor"):
+        device = device[:-len(".monitor")]
+
+    leds = find_leds()
+    if not leds:
+        print("kbdlight-react: no keyboard LED found", file=sys.stderr)
+        return 1
+
+    lock = acquire_lock()
+    if lock is None:
+        print("kbdlight-react: already running", file=sys.stderr)
+        return 1
+
+    rate = 48000
+    size = 2048
+    block = size * 4  # float32le mono
+    dt = size / float(rate)
+
+    try:
+        proc = subprocess.Popen(
+            ["pw-cat", "--record", "--raw", "--target", device,
+             "--format", "f32", "--rate", str(rate), "--channels", "1",
+             "--latency", "10ms", "-P", "stream.capture.sink=true", "-"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0,
+        )
+    except FileNotFoundError:
+        print("kbdlight-react: pw-cat not found (PipeWire tools?)",
+              file=sys.stderr)
+        release_lock(lock)
+        return 1
+
+    saved = snapshot(leds)
+    top = max(8, saved[1], saved_brightness())
+    base = max(8, int(top * idle))
+    level = 0.0
+    avg_db = None
+    slow_db = None
+    band_avg = [None, None, None]
+    prev_energy = None
+    flux_avg = [0.0, 0.0, 0.0]
+    band_warm = 0.0
+    last_hit = 0.0
+    hue = 0.58  # start cool, move with the music
+    watcher = None
+    cur_rgb = None
+    if color_source == "art":
+        watcher = ArtWatcher(interval=1.0, options=art_options)
+        watcher.start()
+    debug = bool(os.environ.get("KBDLIGHT_DEBUG"))
+    frame = 0
+    freqs = np.fft.rfftfreq(size, 1.0 / rate)
+    a_weights = a_weighting(freqs) if weighting else None
+
+    try:
+        while True:
+            data = read_block(proc.stdout, block, 0.08)
+            have_audio = len(data) == block
+            if not have_audio and proc.poll() is not None:
+                break
+
+            target = 0.0
+            db = -90.0
+            devs = [0.0, 0.0, 0.0]
+            if have_audio:
+                x = np.frombuffer(data, dtype="<f4").astype(np.float32)
+                if x.size >= size:
+                    x = np.nan_to_num(x[:size], nan=0.0, posinf=0.0,
+                                      neginf=0.0)
+                    x = np.clip(x, -4.0, 4.0)
+                    rms = float(np.sqrt(np.mean(x * x)))
+                    db = 20.0 * math.log10(max(rms, 1e-9))
+                    base_target = 0.0
+                    transient = 0.0
+                    if db < -70.0:
+                        avg_db = None
+                        slow_db = None
+                        band_avg = [None, None, None]
+                        band_warm = 0.0
+                    else:
+                        band_warm += dt
+                        # auto-gain around the recent average loudness:
+                        # +-range/2 dB maps to the full brightness range
+                        if avg_db is None:
+                            avg_db = db
+                        else:
+                            avg_db += (db - avg_db) * (1.0 - math.exp(-dt / adapt))
+                        base_target = 0.5 + (db - avg_db) / range_db
+                        # beat punch: sudden jump above the fast envelope
+                        if slow_db is None:
+                            slow_db = db
+                        transient = max(0.0, db - slow_db)
+                        slow_db += (db - slow_db) * (1.0 - math.exp(-dt / 0.35))
+
+                    spectrum = np.abs(np.fft.rfft(x * np.hanning(size)))
+                    if a_weights is not None:
+                        spectrum = spectrum * a_weights
+                    low = float(spectrum[(freqs >= 30) & (freqs < 250)].sum())
+                    high = float(spectrum[(freqs >= 1500) & (freqs < 8000)].sum())
+                    ratio = high / (low + high + 1e-9)
+                    target_hue = 0.02 + 0.62 * ratio  # bass warm, treble cool
+                    hue += (target_hue - hue) * 0.2
+
+                    if db < -70.0:
+                        target = 0.0
+                        band_avg = [None, None, None]
+                        prev_energy = None
+                        flux_avg = [0.0, 0.0, 0.0]
+                        devs = [0.0, 0.0, 0.0]
+                    elif bands_on:
+                        energies = []
+                        for lo, hi in ((30, 150), (150, 2000), (2000, 9000)):
+                            energies.append(float(
+                                spectrum[(freqs >= lo) & (freqs < hi)].sum()))
+
+                        if bands_mode == "flux":
+                            if prev_energy is None:
+                                devs = [0.0, 0.0, 0.0]
+                            else:
+                                devs = []
+                                for idx, (energy, prev) in enumerate(
+                                        zip(energies, prev_energy)):
+                                    delta = 20.0 * math.log10(
+                                        (energy + 1e-9) / (prev + 1e-9))
+                                    raw = max(0.0, min(1.0, delta / flux_range))
+                                    gate = max(
+                                        flux_threshold,
+                                        flux_avg[idx] * flux_adapt if flux_adapt > 0 else 0.0)
+                                    if raw > gate:
+                                        devs.append((raw - gate) / max(1e-6, 1.0 - gate))
+                                    else:
+                                        devs.append(0.0)
+                                    flux_avg[idx] += (raw - flux_avg[idx]) * (
+                                        1.0 - math.exp(-dt / 1.5))
+                            prev_energy = energies
+                            # Floor is fixed and dark: only transients raise it.
+                            # Sustained "atmosphere" layers add no floor.
+                            base = 0.0
+                        else:
+                            devs = []
+                            for idx, bdb in enumerate(
+                                    20.0 * math.log10(max(e, 1e-9))
+                                    for e in energies):
+                                avg = band_avg[idx]
+                                if avg is None:
+                                    band_avg[idx] = bdb
+                                    devs.append(0.0)
+                                else:
+                                    if band_warm > 0.25:
+                                        devs.append(max(0.0, min(
+                                            1.0, (bdb - avg) / band_range)))
+                                    else:
+                                        devs.append(0.0)
+                                    band_avg[idx] = avg + (bdb - avg) * (
+                                        1.0 - math.exp(-dt / band_adapt))
+                            base = 0.06 + 0.18 * base_target
+
+                        impact = max(bass_gain * devs[0],
+                                     mid_gain * devs[1],
+                                     high_gain * devs[2])
+                        if impact > 0.05:
+                            now = time.monotonic()
+                            if now - last_hit < min_gap:
+                                impact = 0.0
+                            else:
+                                last_hit = now
+                        target = base + (1.0 - base) * min(1.0, impact)
+                    else:
+                        target = base_target + punch * min(1.0, transient / 6.0)
+                    target = max(0.0, min(1.0, target * sensitivity))
+                else:
+                    target = 0.0
+
+            if target > level:
+                coeff = 1.0 - math.exp(-dt / attack)
+            else:
+                coeff = 1.0 - math.exp(-dt / release)
+            level += (target - level) * coeff
+            if level < 0.004:
+                level = 0.0
+
+            rgb = hsv(hue, 0.95, 1.0)
+            if watcher is not None:
+                accent = watcher.color()
+                if accent:
+                    if cur_rgb is None:
+                        cur_rgb = accent
+                    else:
+                        cur_rgb = tuple(
+                            int(c + (a - c) * 0.2) for c, a in zip(cur_rgb, accent))
+                    rgb = cur_rgb
+            if frame % 20 == 0:
+                top = max(8, saved[1], saved_brightness())
+                base = max(8, int(top * idle))
+            brightness = base + int((top - base) * level)
+            if brightness_mode == "color":
+                factor = brightness / float(top) if top else 0.0
+                out_rgb = tuple(min(255, int(c * factor)) for c in rgb)
+                apply(out_rgb, top, leds)
+            else:
+                apply(rgb, brightness, leds)
+            frame += 1
+            if debug and frame % 10 == 0:
+                extra = ""
+                if bands_on:
+                    extra = " bass=%.2f mid=%.2f high=%.2f" % tuple(devs)
+                print("rms=%.5f db=%.1f target=%.2f level=%.2f bright=%d%s"
+                      % (rms if have_audio else 0.0, db, target, level,
+                         brightness, extra), file=sys.stderr)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        if watcher is not None:
+            watcher.stop()
+        try:
+            proc.terminate()
+            proc.wait(timeout=2)
+        except Exception:
+            proc.kill()
+        restore(leds, saved)
+        release_lock(lock)
+    return 0
+
+
+# ---------------------------------------------------------------------- system
+
+def read_cpu_load(prev):
+    try:
+        with open("/proc/stat") as f:
+            parts = f.readline().split()[1:]
+        values = [int(p) for p in parts]
+    except (OSError, ValueError):
+        return 0.0, prev
+    idle = values[3] + (values[4] if len(values) > 4 else 0)
+    total = sum(values)
+    if prev is None:
+        return 0.0, (idle, total)
+    d_idle = idle - prev[0]
+    d_total = total - prev[1]
+    if d_total <= 0:
+        return 0.0, (idle, total)
+    return max(0.0, min(1.0, 1.0 - d_idle / d_total)), (idle, total)
+
+
+def read_battery():
+    for path in ("/sys/class/power_supply/BAT0/capacity",
+                 "/sys/class/power_supply/BAT1/capacity"):
+        try:
+            with open(path) as f:
+                return max(0, min(100, int(f.read().strip())))
+        except (OSError, ValueError):
+            continue
+    return None
+
+
+def read_mem_usage():
+    """Used RAM as 0..1, ignoring swap."""
+    values = {}
+    try:
+        with open("/proc/meminfo") as f:
+            for line in f:
+                key, _, rest = line.partition(":")
+                if key in ("MemTotal", "MemAvailable"):
+                    values[key] = int(rest.split()[0])
+    except (OSError, ValueError, IndexError):
+        return 0.0
+    total = values.get("MemTotal")
+    avail = values.get("MemAvailable")
+    if not total or avail is None:
+        return 0.0
+    return max(0.0, min(1.0, 1.0 - avail / total))
+
+
+def mode_system(args):
+    config, _ = load_config()
+    source = config["SYSTEM_SOURCE"].lower()
+
+    i = 0
+    while i < len(args):
+        if args[i] == "--source" and i + 1 < len(args):
+            source = args[i + 1].lower()
+            i += 2
+        else:
+            print("unknown option: %s" % args[i], file=sys.stderr)
+            return 1
+
+    if source not in ("cpu", "temp", "battery", "ram", "all"):
+        print("source must be cpu, temp, battery, ram or all", file=sys.stderr)
+        return 1
+
+    leds = find_leds()
+    if not leds:
+        print("kbdlight-react: no keyboard LED found", file=sys.stderr)
+        return 1
+
+    lock = acquire_lock()
+    if lock is None:
+        print("kbdlight-react: already running", file=sys.stderr)
+        return 1
+
+    saved = snapshot(leds)
+    prev = None
+    load = 0.0
+    hue = 0.33
+
+    def battery_score():
+        cap = read_battery()
+        return None if cap is None else cap / 100.0
+
+    try:
+        while True:
+            top = max(8, saved[1], saved_brightness())
+            brightness = int(top * 0.75)
+
+            if source == "cpu":
+                new, prev = read_cpu_load(prev)
+                load += (new - load) * 0.25
+                score = 1.0 - load
+            elif source == "ram":
+                score = 1.0 - read_mem_usage()
+            elif source == "battery":
+                score = battery_score()
+                if score is None:
+                    score = 1.0
+                brightness = int(top * (0.10 + 0.65 * score))
+            elif source == "temp":
+                temp = cpu_temp()
+                t = 0.5 if temp is None else max(0.0, min(1.0, (temp - 40.0) / 55.0))
+                score = 1.0 - t
+            else:  # all = worst of battery / CPU / RAM
+                new, prev = read_cpu_load(prev)
+                load += (new - load) * 0.25
+                scores = [1.0 - load, 1.0 - read_mem_usage()]
+                bat = battery_score()
+                if bat is not None:
+                    scores.append(bat)
+                score = min(scores)
+                brightness = int(top * (0.10 + 0.65 * score))
+
+            score = max(0.0, min(1.0, score))
+            hue += (0.33 * score - hue) * 0.25  # green (good) -> red (bad)
+            apply(hsv(hue, 0.95, 1.0), max(4, brightness), leds)
+            time.sleep(0.4)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        restore(leds, saved)
+        release_lock(lock)
+    return 0
+
+
+# --------------------------------------------------------------------- daemon
+
+def mode_daemon(args):
+    if args:
+        print("daemon takes no options", file=sys.stderr)
+        return 1
+
+    leds = find_leds()
+    if not leds:
+        print("kbdlight-react: no keyboard LED found", file=sys.stderr)
+        return 1
+
+    child = None
+    child_mode = None
+    applied_static = False
+
+    def stop_child():
+        nonlocal child, child_mode
+        if child is None:
+            return
+        if child.poll() is None:
+            child.terminate()
+            try:
+                child.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                child.kill()
+                try:
+                    child.wait(timeout=2)
+                except subprocess.TimeoutExpired:
+                    pass
+        child = None
+        child_mode = None
+
+    try:
+        while True:
+            mode = read_mode()
+
+            if mode == "static":
+                stop_child()
+                if not applied_static:
+                    apply_state(leds)
+                    applied_static = True
+                time.sleep(0.5)
+                continue
+
+            applied_static = False
+            if child is None or child_mode != mode:
+                stop_child()
+                print("mode -> %s" % mode, flush=True)
+                child = subprocess.Popen(
+                    [sys.executable, os.path.abspath(__file__), mode])
+                child_mode = mode
+
+            if child.poll() is not None:
+                print("mode %s exited with %s, restarting"
+                      % (child_mode, child.returncode), file=sys.stderr)
+                child = None
+                child_mode = None
+                time.sleep(1.0)
+            else:
+                time.sleep(0.3)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        stop_child()
+        apply_state(leds)
+    return 0
+
+
+# ---------------------------------------------------------------------- main
+
+def acquire_lock():
+    try:
+        fd = os.open(LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+    except FileExistsError:
+        try:
+            with open(LOCK) as f:
+                pid = int(f.read().strip())
+            os.kill(pid, 0)
+        except (OSError, ValueError):
+            try:
+                os.unlink(LOCK)
+            except OSError:
+                pass
+            return acquire_lock()
+        return None
+    os.write(fd, str(os.getpid()).encode())
+    os.close(fd)
+    return LOCK
+
+
+def release_lock(lock):
+    try:
+        os.unlink(lock)
+    except OSError:
+        pass
+
+
+def list_modes():
+    print("static  ready    saved color, no animation")
+    print("keys    ready    react to key presses")
+    print("music   ready    react to sound (bass/treble -> color, volume -> brightness)")
+    print("system  ready    react to CPU load/temperature or battery")
+    for name in PLANNED:
+        print("%-7s planned  %s" % (name, STUBS[name]))
+
+
+def _stop(signum, frame):
+    raise KeyboardInterrupt
+
+
+def main():
+    try:
+        signal.signal(signal.SIGTERM, _stop)
+    except ValueError:
+        pass
+
+    if len(sys.argv) < 2 or sys.argv[1] in ("-h", "--help", "help"):
+        print(__doc__.strip())
+        return 0
+
+    mode = sys.argv[1].lower()
+
+    if mode == "list":
+        list_modes()
+        return 0
+
+    if mode == "keys":
+        return mode_keys(sys.argv[2:])
+
+    if mode == "music":
+        return mode_music(sys.argv[2:])
+
+    if mode == "system":
+        return mode_system(sys.argv[2:])
+
+    if mode == "daemon":
+        return mode_daemon(sys.argv[2:])
+
+    if mode in ("static", "set-mode"):
+        target = sys.argv[2].lower() if len(sys.argv) > 2 else "static"
+        if target not in MODES:
+            print("mode must be one of: %s" % ", ".join(MODES), file=sys.stderr)
+            return 1
+        if not write_mode(target):
+            print("cannot write %s" % MODE_FILE, file=sys.stderr)
+            return 1
+        print(target)
+        return 0
+
+    if mode in STUBS:
+        print("%s: still a stub, not implemented yet" % mode, file=sys.stderr)
+        print("plan: %s" % STUBS[mode], file=sys.stderr)
+        return 0
+
+    print("unknown mode: %s (try: kbdlight-react list)" % mode, file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())

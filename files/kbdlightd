@@ -1,0 +1,194 @@
+#!/usr/bin/env python3
+"""Clevo keyboard backlight Fn brightness-key daemon.
+
+The tuxedo_keyboard module reports Fn +/- as KEY_KBDILLUMUP/DOWN
+but does not apply them. This daemon does.
+It intentionally ignores the toggle key (Fn + /), which already works.
+"""
+import glob
+import os
+import select
+import struct
+import sys
+import time
+
+LED = "/sys/class/leds/rgb:kbd_backlight"
+BRIGHT = os.path.join(LED, "brightness")
+STATE = "/var/lib/kbd-backlight/state"
+
+STEP = 32
+EV_KEY = 0x01
+EVENT_FMT = "llHHi"
+EVENT_SIZE = struct.calcsize(EVENT_FMT)
+
+KEY_KBDILLUMDOWN = 229
+KEY_KBDILLUMUP = 230
+HANDLED = (KEY_KBDILLUMUP, KEY_KBDILLUMDOWN)
+
+WANTED_NAMES = ("TUXEDO Keyboard", "keyd virtual keyboard")
+DEBOUNCE = 0.08
+_last = {}
+
+
+def device_name(ev_sysfs):
+    try:
+        with open(os.path.join(ev_sysfs, "device/name")) as f:
+            return f.read().strip()
+    except OSError:
+        return None
+
+
+def device_has_keys(ev_sysfs):
+    try:
+        with open(os.path.join(ev_sysfs, "device/capabilities/key")) as f:
+            toks = f.read().split()
+    except OSError:
+        return False
+    words = [int(t, 16) for t in toks][::-1]
+    for k in HANDLED:
+        i, b = divmod(k, 64)
+        if i < len(words) and (words[i] >> b) & 1:
+            return True
+    return False
+
+
+def scan():
+    found = {}
+    for ev in sorted(glob.glob("/sys/class/input/event*")):
+        if device_name(ev) in WANTED_NAMES and device_has_keys(ev):
+            found["/dev/input/" + os.path.basename(ev)] = device_name(ev)
+    return found
+
+
+def read_state_brightness():
+    try:
+        with open(STATE) as f:
+            for line in f:
+                if line.startswith("BRIGHTNESS="):
+                    value = line.split("=", 1)[1].strip().strip('"')
+                    if value.isdigit():
+                        return min(255, int(value))
+    except OSError:
+        pass
+    return None
+
+
+def read_brightness():
+    try:
+        with open(BRIGHT) as f:
+            return int(f.read().strip())
+    except OSError:
+        return 0
+
+
+def write_brightness(value):
+    value = max(0, min(255, value))
+    try:
+        with open(BRIGHT, "w") as f:
+            f.write(str(value))
+        return value
+    except OSError as e:
+        print(f"failed to write brightness: {e}", flush=True)
+        return None
+
+
+def save_brightness(value):
+    """Keep the persisted state in sync with Fn-key brightness changes."""
+    try:
+        color = "255 255 255"
+        try:
+            with open(STATE) as f:
+                for line in f:
+                    if line.startswith("COLOR="):
+                        color = line.split("=", 1)[1].strip().strip('"')
+        except OSError:
+            pass
+        tmp = STATE + ".tmp"
+        with open(tmp, "w") as f:
+            f.write(f'COLOR="{color}"\nBRIGHTNESS="{value}"\n')
+        os.replace(tmp, STATE)
+    except OSError:
+        pass
+
+
+def handle(code):
+    now = time.monotonic()
+    if now - _last.get(code, 0) < DEBOUNCE:
+        return
+    _last[code] = now
+
+    cur = read_state_brightness()
+    if cur is None:
+        cur = read_brightness()
+    if code == KEY_KBDILLUMUP:
+        new = 255 if cur == 0 else cur + STEP
+    else:
+        new = cur - STEP
+
+    got = write_brightness(new)
+    if got is not None:
+        save_brightness(got)
+        print(f"key {code}: brightness {cur} -> {got}", flush=True)
+
+
+def main():
+    if not os.path.isdir(LED):
+        print("LED rgb:kbd_backlight not found; driver not loaded?", flush=True)
+        return 1
+
+    print("kbdlightd running, waiting for Fn + +/- ...", flush=True)
+    fds = {}
+    last_scan = 0.0
+
+    while True:
+        if time.monotonic() - last_scan > 5 or not fds:
+            last_scan = time.monotonic()
+            found = scan()
+            for path, name in found.items():
+                if path not in fds:
+                    try:
+                        fds[path] = (open(path, "rb", buffering=0), name)
+                        print(f"watching {path} ({name})", flush=True)
+                    except OSError as e:
+                        print(f"cannot open {path}: {e}", flush=True)
+            for path in list(fds):
+                if path not in found:
+                    try:
+                        fds[path][0].close()
+                    except OSError:
+                        pass
+                    del fds[path]
+
+        if not fds:
+            time.sleep(2)
+            continue
+
+        try:
+            ready, _, _ = select.select([f for f, _ in fds.values()], [], [], 2)
+        except OSError:
+            fds.clear()
+            continue
+
+        for fd in ready:
+            path = next(p for p, (f, _) in fds.items() if f is fd)
+            try:
+                data = fd.read(EVENT_SIZE)
+            except OSError:
+                data = None
+            if not data or len(data) < EVENT_SIZE:
+                try:
+                    fd.close()
+                except OSError:
+                    pass
+                fds.pop(path, None)
+                continue
+            _, _, etype, code, value = struct.unpack(EVENT_FMT, data)
+            if etype == EV_KEY and value == 1 and code in HANDLED:
+                handle(code)
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        pass

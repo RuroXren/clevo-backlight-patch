@@ -1,0 +1,13 @@
+[Unit]
+Description=Clevo keyboard backlight Fn brightness keys
+After=systemd-modules-load.service
+Wants=systemd-modules-load.service
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 /usr/local/bin/kbdlightd
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

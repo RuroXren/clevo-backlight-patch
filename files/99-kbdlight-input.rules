@@ -1,0 +1,3 @@
+# Let the local user read the built-in keyboard for reactive backlight effects.
+# Only the AT keyboard is opened up, not every input device.
+ACTION=="add|change", SUBSYSTEM=="input", KERNEL=="event*", ATTRS{name}=="AT Translated Set 2 keyboard", MODE="0660", GROUP="users"

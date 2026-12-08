@@ -1,0 +1,12 @@
+[Unit]
+Description=Reactive keyboard backlight (reacts to key presses)
+
+[Service]
+Type=simple
+Environment=PYTHONUNBUFFERED=1
+ExecStart=/usr/local/bin/kbdlight-react daemon
+Restart=on-failure
+RestartSec=2
+
+[Install]
+WantedBy=default.target

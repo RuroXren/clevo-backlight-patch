@@ -1,0 +1,2 @@
+# Allow the 'users' group to control the Clevo keyboard backlight
+SUBSYSTEM=="leds", KERNEL=="rgb:kbd_backlight*", ACTION=="add|change", RUN+="/bin/sh -c 'for f in brightness multi_intensity; do c=/sys/class/leds/%k/$f; [ -e $c ] && chgrp users $c && chmod 0664 $c; done'"

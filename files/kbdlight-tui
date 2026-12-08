@@ -1,0 +1,210 @@
+#!/usr/bin/env python3
+"""Tiny terminal UI for the keyboard backlight modes."""
+
+import curses
+import os
+import subprocess
+import sys
+
+MODES = [
+    ("static", "saved color and brightness, no animation"),
+    ("keys", "lights up when you type, fades when idle"),
+    ("music", "reacts to sound: bass/treble and loudness"),
+    ("system", "reacts to battery / CPU / RAM"),
+]
+
+SYSTEM_SOURCES = [
+    ("battery", "green at 100%, red at 0%, brightness 75%..10%"),
+    ("cpu", "green when idle, red under load"),
+    ("ram", "green when free, red when full (swap ignored)"),
+    ("all", "worst of battery / CPU / RAM"),
+]
+
+CONFIG_DIR = os.path.expanduser("~/.config/kbdlight")
+CONFIG = os.path.join(CONFIG_DIR, "config")
+MODE_FILE = os.path.join(CONFIG_DIR, "mode")
+SERVICE = "kbdlight-react"
+DEFAULT_SOURCE = "cpu"
+
+
+def read_mode():
+    try:
+        with open(MODE_FILE) as f:
+            mode = f.read().strip().lower()
+    except OSError:
+        return "static"
+    return mode if mode in [m for m, _ in MODES] else "static"
+
+
+def read_source():
+    try:
+        with open(CONFIG) as f:
+            for line in f:
+                line = line.strip()
+                if line.upper().startswith("SYSTEM_SOURCE"):
+                    value = line.partition("=")[2].strip().strip('"').strip("'")
+                    if value in [s for s, _ in SYSTEM_SOURCES]:
+                        return value
+    except OSError:
+        pass
+    return DEFAULT_SOURCE
+
+
+def write_source(source):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    lines = []
+    found = False
+    try:
+        with open(CONFIG) as f:
+            for line in f:
+                if line.strip().upper().startswith("SYSTEM_SOURCE"):
+                    lines.append('SYSTEM_SOURCE=%s\n' % source)
+                    found = True
+                else:
+                    lines.append(line)
+    except OSError:
+        lines = []
+    if not found:
+        lines.append('SYSTEM_SOURCE=%s\n' % source)
+    with open(CONFIG, "w") as f:
+        f.writelines(lines)
+
+
+def set_mode(mode):
+    os.makedirs(CONFIG_DIR, exist_ok=True)
+    with open(MODE_FILE, "w") as f:
+        f.write(mode + "\n")
+    try:
+        subprocess.run(["systemctl", "--user", "restart", SERVICE],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                       timeout=5)
+    except Exception:
+        pass
+
+
+def service_active():
+    try:
+        out = subprocess.run(["systemctl", "--user", "is-active", SERVICE],
+                             capture_output=True, text=True, timeout=3)
+        return out.stdout.strip() == "active"
+    except Exception:
+        return False
+
+
+def draw(scr, screen, selected, source_sel, current, source):
+    scr.erase()
+    height, width = scr.getmaxyx()
+
+    if screen == 0:
+        scr.addstr(1, 2, "Keyboard backlight", curses.A_BOLD)
+        for i, (name, description) in enumerate(MODES):
+            if name == "system":
+                description = "%s (%s)" % (description, source)
+            mark = ">" if i == selected else " "
+            active = "*" if name == current else " "
+            line = "%s %s %-7s %s" % (mark, active, name, description)
+            attr = curses.A_REVERSE if i == selected else curses.A_NORMAL
+            scr.addstr(3 + i * 2, 2, line[: max(0, width - 4)], attr)
+        hint = "Enter apply/choose   up/down move   e edit config   q quit"
+    else:
+        scr.addstr(1, 2, "System mode: what to follow", curses.A_BOLD)
+        for i, (name, description) in enumerate(SYSTEM_SOURCES):
+            mark = ">" if i == source_sel else " "
+            active = "*" if name == source else " "
+            line = "%s %s %-8s %s" % (mark, active, name, description)
+            attr = curses.A_REVERSE if i == source_sel else curses.A_NORMAL
+            scr.addstr(3 + i * 2, 2, line[: max(0, width - 4)], attr)
+        hint = "Enter apply   Esc back   q quit"
+
+    state = "running" if service_active() else "stopped"
+    scr.addstr(height - 3, 2, "service: %s" % state)
+    scr.addstr(height - 2, 2, hint[: max(0, width - 4)])
+    try:
+        scr.refresh()
+    except curses.error:
+        pass
+
+
+def edit_config():
+    editor = os.environ.get("EDITOR") or os.environ.get("VISUAL") or "nano"
+    try:
+        curses.endwin()
+    except curses.error:
+        pass
+    subprocess.call([editor, CONFIG])
+    try:
+        curses.doupdate()
+    except curses.error:
+        pass
+    if service_active():
+        subprocess.run(["systemctl", "--user", "restart", SERVICE],
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+
+def main(scr):
+    curses.curs_set(0)
+    scr.keypad(True)
+    current = read_mode()
+    source = read_source()
+    selected = 0
+    source_sel = 0
+    for i, (name, _) in enumerate(MODES):
+        if name == current:
+            selected = i
+    for i, (name, _) in enumerate(SYSTEM_SOURCES):
+        if name == source:
+            source_sel = i
+    screen = 0
+
+    while True:
+        draw(scr, screen, selected, source_sel, current, source)
+        key = scr.getch()
+
+        if screen == 0:
+            if key in (curses.KEY_UP, ord("k")):
+                selected = (selected - 1) % len(MODES)
+            elif key in (curses.KEY_DOWN, ord("j")):
+                selected = (selected + 1) % len(MODES)
+            elif key in (curses.KEY_ENTER, 10, 13):
+                name = MODES[selected][0]
+                if name == "system":
+                    screen = 1
+                else:
+                    current = name
+                    set_mode(current)
+            elif key in (ord("e"),):
+                edit_config()
+            elif key in (ord("q"), 27):
+                break
+        else:
+            if key in (curses.KEY_UP, ord("k")):
+                source_sel = (source_sel - 1) % len(SYSTEM_SOURCES)
+            elif key in (curses.KEY_DOWN, ord("j")):
+                source_sel = (source_sel + 1) % len(SYSTEM_SOURCES)
+            elif key in (curses.KEY_ENTER, 10, 13):
+                source = SYSTEM_SOURCES[source_sel][0]
+                write_source(source)
+                current = "system"
+                set_mode(current)
+                screen = 0
+            elif key in (27, curses.KEY_LEFT):
+                screen = 0
+            elif key in (ord("q"),):
+                break
+
+
+def plain_list():
+    print("modes: static, keys, music, system")
+    print("current:", read_mode())
+    print("system source:", read_source())
+    print("service:", "running" if service_active() else "stopped")
+
+
+if __name__ == "__main__":
+    if not sys.stdin.isatty() or not sys.stdout.isatty():
+        plain_list()
+        sys.exit(0)
+    try:
+        curses.wrapper(main)
+    except KeyboardInterrupt:
+        pass

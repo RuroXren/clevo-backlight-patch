@@ -1,0 +1,5 @@
+#!/bin/sh
+# Re-apply keyboard backlight after resume
+case "$1" in
+    post) /usr/local/bin/kbdlight apply ;;
+esac
