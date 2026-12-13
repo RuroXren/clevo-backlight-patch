@@ -21,7 +21,7 @@
 
 ## Установка
 
-Arch Linux, Secure Boot выключен.
+Linux, Secure Boot выключен.
 
 ```bash
 git clone <repo-url> ~/Documents/clevo-backlight
