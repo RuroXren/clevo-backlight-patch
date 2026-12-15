@@ -47,6 +47,7 @@ import math
 import os
 import select
 import signal
+import stat
 import subprocess
 import sys
 import threading
@@ -56,10 +57,15 @@ import urllib.request
 
 STATE = "/var/lib/kbd-backlight/state"
 LED_GLOB = "/sys/class/leds/rgb:kbd_backlight*"
-LOCK = "/tmp/kbdlight-react.lock"
+LOCK_NAME = "kbdlight-react.lock"
 KEYBOARD_NAME = "AT Translated Set 2 keyboard"
 FRAME = 1.0 / 30.0
-CONFIG_DIR = os.path.expanduser("~/.config/kbdlight")
+CONFIG_DIR = os.path.join(
+    os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+    "kbdlight")
+CACHE_DIR = os.path.join(
+    os.environ.get("XDG_CACHE_HOME") or os.path.expanduser("~/.cache"),
+    "kbdlight")
 CONFIG = os.path.join(CONFIG_DIR, "config")
 OLD_CONFIG = os.path.expanduser("~/.config/kbdlight-react.conf")
 MODE_FILE = os.path.join(CONFIG_DIR, "mode")
@@ -267,16 +273,26 @@ def find_keyboard(path=None):
         return path
     import evdev
 
+    fallback = None
     for node in evdev.list_devices():
         try:
             dev = evdev.InputDevice(node)
         except OSError:
             continue
-        if dev.name == KEYBOARD_NAME:
+        name = dev.name or ""
+        if name == KEYBOARD_NAME:
             p = dev.path
             dev.close()
             return p
-    return None
+        if fallback is None and "keyboard" in name.lower():
+            try:
+                keys = dev.capabilities().get(evdev.ecodes.EV_KEY, [])
+            except Exception:
+                keys = []
+            if evdev.ecodes.KEY_A in keys:
+                fallback = dev.path
+        dev.close()
+    return fallback
 
 
 def key_events(device, stdin_mode):
@@ -319,7 +335,7 @@ class KeyReactor:
         self.fade = max(0.05, fade)
         self.hue_step = hue_step
         self.gain = max(0.0, min(1.0, gain))
-        self.idle = idle
+        self.idle = max(0.0, min(1.0, idle))
         self.saved = saved
         self.top = max(8, saved[1], saved_brightness())
         self.base = max(8, int(self.top * idle))
@@ -599,7 +615,7 @@ def fetch_art(url):
         return None
     if parsed.scheme in ("http", "https"):
         key = hashlib.sha1(url.encode("utf-8")).hexdigest()[:16]
-        cache = os.path.expanduser("~/.cache/kbdlight")
+        cache = CACHE_DIR
         path = os.path.join(cache, "art-%s" % key)
         if os.path.exists(path) and os.path.getsize(path) > 0:
             return path
@@ -723,6 +739,7 @@ def mode_music(args):
         idle, sensitivity = 0.08, 1.0
         attack, release = 0.04, 0.12
         range_db, adapt, punch = 14.0, 20.0, 0.35
+    idle = max(0.0, min(1.0, idle))
     attack = max(0.005, attack)
     release = max(0.005, release)
     range_db = max(4.0, range_db)
@@ -1096,14 +1113,48 @@ def read_cpu_load(prev):
 
 
 def read_battery():
-    for path in ("/sys/class/power_supply/BAT0/capacity",
-                 "/sys/class/power_supply/BAT1/capacity"):
+    for d in sorted(glob.glob("/sys/class/power_supply/*")):
         try:
-            with open(path) as f:
+            with open(os.path.join(d, "type")) as f:
+                if f.read().strip() != "Battery":
+                    continue
+            with open(os.path.join(d, "capacity")) as f:
                 return max(0, min(100, int(f.read().strip())))
         except (OSError, ValueError):
             continue
     return None
+
+
+def cpu_temp():
+    best = None
+    for name_path in glob.glob("/sys/class/hwmon/hwmon*/name"):
+        try:
+            with open(name_path) as f:
+                if f.read().strip() not in ("coretemp", "k10temp", "zenpower",
+                                            "cpu_thermal", "soc_thermal"):
+                    continue
+        except OSError:
+            continue
+        base = os.path.dirname(name_path)
+        for t in glob.glob(os.path.join(base, "temp*_input")):
+            try:
+                with open(t) as f:
+                    value = int(f.read().strip()) / 1000.0
+            except (OSError, ValueError):
+                continue
+            if best is None or value > best:
+                best = value
+    if best is not None:
+        return best
+    for t in glob.glob("/sys/class/thermal/thermal_zone*/temp"):
+        try:
+            with open(t) as f:
+                value = int(f.read().strip()) / 1000.0
+        except (OSError, ValueError):
+            continue
+        if best is None or value > best:
+            best = value
+    return best
 
 
 def read_mem_usage():
@@ -1273,24 +1324,44 @@ def mode_daemon(args):
 
 # ---------------------------------------------------------------------- main
 
-def acquire_lock():
+def lock_dir():
+    d = os.environ.get("XDG_RUNTIME_DIR")
+    if d and os.path.isdir(d) and os.access(d, os.W_OK):
+        return d
+    d = "/tmp/kbdlight-%d" % os.getuid()
     try:
-        fd = os.open(LOCK, os.O_CREAT | os.O_EXCL | os.O_WRONLY)
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        st = os.lstat(d)
+    except OSError:
+        return None
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.getuid():
+        return None
+    return d
+
+
+def acquire_lock():
+    d = lock_dir()
+    if d is None:
+        return None
+    lock = os.path.join(d, LOCK_NAME)
+    flags = os.O_CREAT | os.O_EXCL | os.O_WRONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(lock, flags, 0o600)
     except FileExistsError:
         try:
-            with open(LOCK) as f:
+            with open(lock) as f:
                 pid = int(f.read().strip())
             os.kill(pid, 0)
         except (OSError, ValueError):
             try:
-                os.unlink(LOCK)
+                os.unlink(lock)
             except OSError:
-                pass
+                return None
             return acquire_lock()
         return None
     os.write(fd, str(os.getpid()).encode())
     os.close(fd)
-    return LOCK
+    return lock
 
 
 def release_lock(lock):

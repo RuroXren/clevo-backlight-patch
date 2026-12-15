@@ -3,6 +3,7 @@
 
 import curses
 import os
+import shlex
 import subprocess
 import sys
 
@@ -20,7 +21,9 @@ SYSTEM_SOURCES = [
     ("all", "worst of battery / CPU / RAM"),
 ]
 
-CONFIG_DIR = os.path.expanduser("~/.config/kbdlight")
+CONFIG_DIR = os.path.join(
+    os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config"),
+    "kbdlight")
 CONFIG = os.path.join(CONFIG_DIR, "config")
 MODE_FILE = os.path.join(CONFIG_DIR, "mode")
 SERVICE = "kbdlight-react"
@@ -131,7 +134,16 @@ def edit_config():
         curses.endwin()
     except curses.error:
         pass
-    subprocess.call([editor, CONFIG])
+    try:
+        cmd = shlex.split(editor)
+    except ValueError:
+        cmd = [editor]
+    if not cmd:
+        cmd = ["nano"]
+    try:
+        subprocess.call(cmd + [CONFIG])
+    except OSError:
+        pass
     try:
         curses.doupdate()
     except curses.error:

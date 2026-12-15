@@ -37,7 +37,12 @@ kbdlight mode keys
 Только userspace, если драйвер уже стоит: `sudo sh files/install.sh`.
 
 Зависимости: `dkms`, `base-devel`, заголовки ядра, `python-numpy`,
-`python-pillow`, `playerctl`, PipeWire (`pw-cat`), `pactl`.
+`python-pillow`, `python-evdev`, `playerctl`, PipeWire (`pw-cat`), `pactl`.
+
+`setup.sh` сам ставит пакеты только в Arch Linux (`pacman`); в других
+дистрибутивах установите зависимости вручную — остальная часть скрипта
+работает без привязки к дистрибутиву. Права на LED и клавиатуру выдаются
+на основную группу пользователя, запустившего установку (`sudo`).
 
 ## Использование
 

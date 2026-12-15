@@ -12,8 +12,7 @@ import struct
 import sys
 import time
 
-LED = "/sys/class/leds/rgb:kbd_backlight"
-BRIGHT = os.path.join(LED, "brightness")
+LED_GLOB = "/sys/class/leds/rgb:kbd_backlight*"
 STATE = "/var/lib/kbd-backlight/state"
 
 STEP = 32
@@ -25,7 +24,7 @@ KEY_KBDILLUMDOWN = 229
 KEY_KBDILLUMUP = 230
 HANDLED = (KEY_KBDILLUMUP, KEY_KBDILLUMDOWN)
 
-WANTED_NAMES = ("TUXEDO Keyboard", "keyd virtual keyboard")
+WANTED_NAMES = ("TUXEDO Keyboard", "Clevo Keyboard", "keyd virtual keyboard")
 DEBOUNCE = 0.08
 _last = {}
 
@@ -73,29 +72,48 @@ def read_state_brightness():
     return None
 
 
+def led_paths():
+    return [
+        p for p in sorted(glob.glob(LED_GLOB))
+        if os.path.exists(os.path.join(p, "brightness"))
+    ]
+
+
 def read_brightness():
-    try:
-        with open(BRIGHT) as f:
-            return int(f.read().strip())
-    except OSError:
-        return 0
+    for led in led_paths():
+        try:
+            with open(os.path.join(led, "brightness")) as f:
+                return int(f.read().strip())
+        except (OSError, ValueError):
+            continue
+    return 0
 
 
 def write_brightness(value):
     value = max(0, min(255, value))
-    try:
-        with open(BRIGHT, "w") as f:
-            f.write(str(value))
-        return value
-    except OSError as e:
-        print(f"failed to write brightness: {e}", flush=True)
-        return None
+    ok = False
+    for led in led_paths():
+        try:
+            with open(os.path.join(led, "brightness"), "w") as f:
+                f.write(str(value))
+            ok = True
+        except OSError as e:
+            print(f"failed to write brightness to {led}: {e}", flush=True)
+    return value if ok else None
 
 
 def save_brightness(value):
     """Keep the persisted state in sync with Fn-key brightness changes."""
     try:
         color = "255 255 255"
+        old_mode = 0o644
+        old_owner = None
+        try:
+            st = os.stat(STATE)
+            old_mode = st.st_mode & 0o7777
+            old_owner = (st.st_uid, st.st_gid)
+        except OSError:
+            pass
         try:
             with open(STATE) as f:
                 for line in f:
@@ -106,6 +124,12 @@ def save_brightness(value):
         tmp = STATE + ".tmp"
         with open(tmp, "w") as f:
             f.write(f'COLOR="{color}"\nBRIGHTNESS="{value}"\n')
+        try:
+            os.chmod(tmp, old_mode)
+            if old_owner is not None:
+                os.chown(tmp, old_owner[0], old_owner[1])
+        except OSError:
+            pass
         os.replace(tmp, STATE)
     except OSError:
         pass
@@ -132,7 +156,7 @@ def handle(code):
 
 
 def main():
-    if not os.path.isdir(LED):
+    if not led_paths():
         print("LED rgb:kbd_backlight not found; driver not loaded?", flush=True)
         return 1
 
